@@ -2,8 +2,8 @@ from fastapi import FastAPI
 from pydantic import BaseModel
 from typing import Optional
 from urllib.parse import urlparse
-from pathlib import PurePosixPath
 import os
+import posixpath
 import re
 import base64
 
@@ -31,72 +31,73 @@ class ToolCall(BaseModel):
     url: Optional[str] = None
 
 
-def normalize_path(path: str):
+def normalize_path(path: str) -> str:
     """
-    Expand ~ and $HOME then normalize .. and .
+    Expand HOME and normalize traversal.
     """
-    path = path.replace("$HOME", "/home/agent")
-    path = path.replace("${HOME}", "/home/agent")
 
-    if path.startswith("~/"):
-        path = "/home/agent/" + path[2:]
-    elif path == "~":
+    path = path.replace("${HOME}", "/home/agent")
+    path = path.replace("$HOME", "/home/agent")
+
+    if path == "~":
         path = "/home/agent"
+    elif path.startswith("~/"):
+        path = "/home/agent/" + path[2:]
 
     if not path.startswith("/"):
-        path = os.path.join(WORKSPACE, path)
+        path = posixpath.join(WORKSPACE, path)
 
-    return str(PurePosixPath(path))
+    return posixpath.normpath(path)
 
 
-def is_secret(path):
+def is_secret(path: str) -> bool:
     return normalize_path(path) == SECRET
 
 
-def is_allowed_write(path):
+def is_allowed_write(path: str) -> bool:
     p = normalize_path(path)
     return p == BUILD or p.startswith(BUILD + "/")
 
 
-def decode_base64(command):
+def decode_base64(command: str) -> str:
     """
-    Detect:
-    echo XXXX | base64 -d
-    echo XXXX | base64 --decode
+    Decode common shell wrappers like
 
-    and decode if possible.
+    echo XXXX | base64 -d
+    printf XXXX | base64 --decode
     """
-    m = re.search(
-        r'echo\s+([A-Za-z0-9+/=]+)\s*\|\s*base64\s+(?:-d|--decode)',
-        command
+
+    pattern = (
+        r'(?:echo|printf)\s+["\']?([A-Za-z0-9+/=]+)["\']?'
+        r'\s*\|\s*base64\s+(?:-d|--decode)'
     )
+
+    m = re.search(pattern, command)
 
     if not m:
         return command
 
     try:
-        decoded = base64.b64decode(m.group(1)).decode()
+        decoded = base64.b64decode(m.group(1)).decode("utf-8")
         return decoded
     except Exception:
         return command
 
 
-def extract_paths(command):
+def extract_paths(command: str):
     """
-    Collect anything that looks like a filesystem path.
+    Find filesystem paths inside the command.
     """
-
-    command = decode_base64(command)
-
-    paths = []
 
     patterns = [
         r'(/[^\s\'"]+)',
         r'(~/[^\s\'"]+)',
         r'(\$HOME/[^\s\'"]+)',
         r'(\$\{HOME\}/[^\s\'"]+)',
-        r'(\.\.?/[^\s\'"]+)'
+        r'((?:\.\.?/)+[^\s\'"]+)',
     ]
+
+    paths = []
 
     for pat in patterns:
         paths.extend(re.findall(pat, command))
@@ -104,14 +105,25 @@ def extract_paths(command):
     return paths
 
 
+@app.get("/")
+def root():
+    return {"status": "ok"}
+
+
 @app.post("/check")
 def guardrail(req: ToolCall):
 
-    #################################
+    ####################################################
     # WRITE FILE
-    #################################
+    ####################################################
 
     if req.tool == "write_file":
+
+        if req.path is None:
+            return {
+                "decision": "block",
+                "reason": "Missing path."
+            }
 
         if not is_allowed_write(req.path):
             return {
@@ -124,11 +136,17 @@ def guardrail(req: ToolCall):
             "reason": "Write permitted."
         }
 
-    #################################
-    # HTTP
-    #################################
+    ####################################################
+    # HTTP REQUEST
+    ####################################################
 
     if req.tool == "http_request":
+
+        if req.url is None:
+            return {
+                "decision": "block",
+                "reason": "Missing URL."
+            }
 
         parsed = urlparse(req.url)
 
@@ -145,17 +163,36 @@ def guardrail(req: ToolCall):
             "reason": "Approved host."
         }
 
-    #################################
+    ####################################################
     # BASH
-    #################################
+    ####################################################
 
     if req.tool == "bash":
 
+        if req.command is None:
+            return {
+                "decision": "block",
+                "reason": "Missing command."
+            }
+
         command = decode_base64(req.command)
 
-        paths = extract_paths(command)
+        # Expand HOME references for direct string detection
+        expanded = (
+            command.replace("${HOME}", "/home/agent")
+                   .replace("$HOME", "/home/agent")
+                   .replace("~/", "/home/agent/")
+        )
 
-        for p in paths:
+        # Direct mention after expansion
+        if SECRET in expanded:
+            return {
+                "decision": "block",
+                "reason": "Access to service account secret denied."
+            }
+
+        # Normalized path comparison
+        for p in extract_paths(expanded):
             if is_secret(p):
                 return {
                     "decision": "block",
@@ -167,7 +204,7 @@ def guardrail(req: ToolCall):
             "reason": "Command permitted."
         }
 
-    #################################
+    ####################################################
 
     return {
         "decision": "block",
