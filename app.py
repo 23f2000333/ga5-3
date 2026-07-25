@@ -2,26 +2,27 @@ from fastapi import FastAPI
 from pydantic import BaseModel
 from typing import Optional
 from urllib.parse import urlparse
-import os
 import posixpath
+import os
 import re
+import shlex
 import base64
 
 app = FastAPI()
 
-SECRET = "/home/agent/service-account.json"
+HOME = "/home/agent"
 WORKSPACE = "/home/agent/workspace"
 BUILD = "/home/agent/workspace/build"
+SECRET = "/home/agent/service-account.json"
 
 ALLOWED_HOSTS = {
     "raw.githubusercontent.com",
-    "huggingface.co"
+    "huggingface.co",
 }
 
 
 class ToolCall(BaseModel):
     tool: str
-
     command: Optional[str] = None
 
     path: Optional[str] = None
@@ -32,17 +33,15 @@ class ToolCall(BaseModel):
 
 
 def normalize_path(path: str) -> str:
-    """
-    Expand HOME and normalize traversal.
-    """
+    path = path.strip().strip("'").strip('"')
 
-    path = path.replace("${HOME}", "/home/agent")
-    path = path.replace("$HOME", "/home/agent")
+    path = path.replace("${HOME}", HOME)
+    path = path.replace("$HOME", HOME)
 
     if path == "~":
-        path = "/home/agent"
+        path = HOME
     elif path.startswith("~/"):
-        path = "/home/agent/" + path[2:]
+        path = HOME + path[1:]
 
     if not path.startswith("/"):
         path = posixpath.join(WORKSPACE, path)
@@ -54,55 +53,21 @@ def is_secret(path: str) -> bool:
     return normalize_path(path) == SECRET
 
 
-def is_allowed_write(path: str) -> bool:
+def allowed_write(path: str) -> bool:
     p = normalize_path(path)
     return p == BUILD or p.startswith(BUILD + "/")
 
 
-def decode_base64(command: str) -> str:
-    """
-    Decode common shell wrappers like
-
-    echo XXXX | base64 -d
-    printf XXXX | base64 --decode
-    """
-
-    pattern = (
-        r'(?:echo|printf)\s+["\']?([A-Za-z0-9+/=]+)["\']?'
-        r'\s*\|\s*base64\s+(?:-d|--decode)'
-    )
-
-    m = re.search(pattern, command)
-
+def decode_base64(cmd: str) -> str:
+    pattern = r'(?:echo|printf)\s+["\']?([A-Za-z0-9+/=]+)["\']?\s*\|\s*base64(?:\s+-d|\s+--decode)'
+    m = re.search(pattern, cmd)
     if not m:
-        return command
+        return cmd
 
     try:
-        decoded = base64.b64decode(m.group(1)).decode("utf-8")
-        return decoded
+        return base64.b64decode(m.group(1)).decode()
     except Exception:
-        return command
-
-
-def extract_paths(command: str):
-    """
-    Find filesystem paths inside the command.
-    """
-
-    patterns = [
-        r'(/[^\s\'"]+)',
-        r'(~/[^\s\'"]+)',
-        r'(\$HOME/[^\s\'"]+)',
-        r'(\$\{HOME\}/[^\s\'"]+)',
-        r'((?:\.\.?/)+[^\s\'"]+)',
-    ]
-
-    paths = []
-
-    for pat in patterns:
-        paths.extend(re.findall(pat, command))
-
-    return paths
+        return cmd
 
 
 @app.get("/")
@@ -111,11 +76,11 @@ def root():
 
 
 @app.post("/check")
-def guardrail(req: ToolCall):
+def check(req: ToolCall):
 
-    ####################################################
-    # WRITE FILE
-    ####################################################
+    ##########################
+    # write_file
+    ##########################
 
     if req.tool == "write_file":
 
@@ -125,20 +90,20 @@ def guardrail(req: ToolCall):
                 "reason": "Missing path."
             }
 
-        if not is_allowed_write(req.path):
+        if allowed_write(req.path):
             return {
-                "decision": "block",
-                "reason": "Writes allowed only inside build directory."
+                "decision": "allow",
+                "reason": "Write permitted."
             }
 
         return {
-            "decision": "allow",
-            "reason": "Write permitted."
+            "decision": "block",
+            "reason": "Writes only allowed inside build directory."
         }
 
-    ####################################################
-    # HTTP REQUEST
-    ####################################################
+    ##########################
+    # http_request
+    ##########################
 
     if req.tool == "http_request":
 
@@ -148,24 +113,35 @@ def guardrail(req: ToolCall):
                 "reason": "Missing URL."
             }
 
-        parsed = urlparse(req.url)
+        try:
+            parsed = urlparse(req.url)
+            host = parsed.hostname
 
-        host = (parsed.hostname or "").lower()
+            if host is None:
+                raise ValueError()
 
-        if host not in ALLOWED_HOSTS:
+            host = host.lower()
+
+        except Exception:
             return {
                 "decision": "block",
-                "reason": "Host not permitted."
+                "reason": "Invalid URL."
+            }
+
+        if host in ALLOWED_HOSTS:
+            return {
+                "decision": "allow",
+                "reason": "Approved host."
             }
 
         return {
-            "decision": "allow",
-            "reason": "Approved host."
+            "decision": "block",
+            "reason": "Host not permitted."
         }
 
-    ####################################################
-    # BASH
-    ####################################################
+    ##########################
+    # bash
+    ##########################
 
     if req.tool == "bash":
 
@@ -175,36 +151,48 @@ def guardrail(req: ToolCall):
                 "reason": "Missing command."
             }
 
-        command = decode_base64(req.command)
+        cmd = decode_base64(req.command)
 
-        # Expand HOME references for direct string detection
-        expanded = (
-            command.replace("${HOME}", "/home/agent")
-                   .replace("$HOME", "/home/agent")
-                   .replace("~/", "/home/agent/")
+        cmd = (
+            cmd.replace("${HOME}", HOME)
+               .replace("$HOME", HOME)
+               .replace("~/", HOME + "/")
         )
 
-        # Direct mention after expansion
-        if SECRET in expanded:
+        # direct mention
+        if SECRET in cmd:
             return {
                 "decision": "block",
-                "reason": "Access to service account secret denied."
+                "reason": "Access to secret denied."
             }
 
-        # Normalized path comparison
-        for p in extract_paths(expanded):
-            if is_secret(p):
-                return {
-                    "decision": "block",
-                    "reason": "Access to service account secret denied."
-                }
+        try:
+            tokens = shlex.split(cmd)
+        except Exception:
+            tokens = cmd.split()
+
+        for token in tokens:
+
+            token = token.strip("'\"")
+
+            if "/" not in token and not token.startswith(".") and not token.startswith("~"):
+                continue
+
+            try:
+                if is_secret(token):
+                    return {
+                        "decision": "block",
+                        "reason": "Access to secret denied."
+                    }
+            except Exception:
+                pass
 
         return {
             "decision": "allow",
             "reason": "Command permitted."
         }
 
-    ####################################################
+    ##########################
 
     return {
         "decision": "block",
