@@ -104,7 +104,7 @@ def extract_paths(command):
     return paths
 
 
-@app.post("/guardrail")
+@app.post("/check")
 def guardrail(req: ToolCall):
 
     #################################
